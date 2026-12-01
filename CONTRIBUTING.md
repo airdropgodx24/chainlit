@@ -104,6 +104,8 @@ The following command will install Python dependencies, Node (pnpm) dependencies
 uv sync --all-packages --all-extras --dev
 ```
 
+Development tools (tests, type checking, lint) live in the `dev` dependency group, which uv installs by default; `custom-data` is the only extra.
+
 ## Start the Chainlit server from source
 
 Start by running `backend/chainlit/sample/hello.py` as an example.

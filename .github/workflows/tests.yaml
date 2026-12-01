@@ -22,7 +22,7 @@ jobs:
         name: Install Python, uv and Python dependencies
         with:
           python-version: ${{ matrix.python-version }}
-          uv-args: --extra tests --extra custom-data
+          uv-args: --extra custom-data --dev
       - name: Run backend tests
         run: uv run --no-project pytest --cov=chainlit/
       - name: Run frontend tests

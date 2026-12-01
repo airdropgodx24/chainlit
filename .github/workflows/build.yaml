@@ -46,8 +46,9 @@ jobs:
         name: Install Python, uv and Python dependencies
         with:
           # Dependencies only: installing the workspace package would run the
-          # JS build a first time.
-          uv-args: --no-install-workspace
+          # JS build a first time. The dev group is a default group and the
+          # build does not need it.
+          uv-args: --no-install-workspace --no-dev
       - name: Stamp build version
         id: stamp
         env:

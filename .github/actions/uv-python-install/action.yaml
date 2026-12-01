@@ -11,7 +11,7 @@ inputs:
     required: true
     default: 'latest'
   uv-args:
-    description: Extra uv args, for example dependencies to install, e.g. --extra tests --extra dev.
+    description: Extra uv args, for example dependencies to install, e.g. --all-extras --dev.
     required: false
   working-directory:
     description: Working directory for uv command.

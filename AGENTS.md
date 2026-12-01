@@ -30,6 +30,8 @@ Chainlit is a Python framework for building production-ready conversational AI a
 | Backend  | `uv sync --all-extras` | `backend/` |
 | Frontend | `pnpm install`         | repo root  |
 
+Development tools (tests, type checking, lint) live in the `dev` dependency group, which uv installs by default; `custom-data` is the only extra.
+
 ### Build
 
 |                   | Command                                      | Directory  | What it does                                                                                  |

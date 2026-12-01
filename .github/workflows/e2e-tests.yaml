@@ -67,7 +67,7 @@ jobs:
           working-directory: ${{ env.BACKEND_DIR }}
           # Dependencies only: chainlit itself comes from the wheel below, so
           # the frontend is not rebuilt in every shard.
-          uv-args: --no-install-workspace --extra tests
+          uv-args: --no-install-workspace --dev
       - name: Download the distributions built for this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
