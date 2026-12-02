@@ -48,19 +48,25 @@ from chainlit.config import (
     DEFAULT_HOST,
     FILES_DIRECTORY,
     PACKAGE_ROOT,
-    ChainlitConfig,
     config,
+    get_session_config,
     load_module,
     public_dir,
     reload_config,
 )
+from chainlit.context import init_ws_context
 from chainlit.data import get_data_layer
 from chainlit.data.acl import is_thread_author
 from chainlit.logger import logger
 from chainlit.markdown import get_markdown_str
 from chainlit.oauth_providers import get_oauth_provider
 from chainlit.secret import random_secret
-from chainlit.session import select_chat_profile
+from chainlit.session import (
+    McpSession,
+    WebsocketSession,
+    select_chat_profile,
+    stop_mcp_task,
+)
 from chainlit.types import (
     AskFileSpec,
     CallActionRequest,
@@ -877,16 +883,16 @@ async def project_settings(
     # Pick the profile exactly as `resolve_session_config` does for the
     # session, so a client that names no (or an unknown) profile is shown
     # the config the backend will enforce for it.
-    cfg = config
-    current_profile = select_chat_profile(chat_profiles, chat_profile)
-    if current_profile and getattr(current_profile, "config_overrides", None):
-        cfg = config.with_overrides(current_profile.config_overrides)
+    session_config = config.for_profile(
+        select_chat_profile(chat_profiles, chat_profile)
+    )
 
-    features_dict = cfg.features.model_dump()
+    features_dict = session_config.features.model_dump()
     # Strip sensitive details from MCP server configs — only expose name and type to clients
     if "mcp" in features_dict and isinstance(features_dict["mcp"].get("servers"), list):
         features_dict["mcp"]["servers"] = [
-            {"name": s.name, "type": s.type} for s in cfg.features.mcp.servers
+            {"name": s.name, "type": s.type}
+            for s in session_config.features.mcp.servers
         ]
     # Don't leak the SSRF allowlist (allowed_urls) to the browser — clients only need
     # to know whether user-provided servers are enabled.
@@ -898,15 +904,15 @@ async def project_settings(
         }
     return JSONResponse(
         content={
-            "ui": cfg.ui.model_dump(),
+            "ui": session_config.ui.model_dump(),
             "features": features_dict,
-            "userEnv": cfg.project.user_env,
-            "maskUserEnv": cfg.project.mask_user_env,
+            "userEnv": session_config.project.user_env,
+            "maskUserEnv": session_config.project.mask_user_env,
             "dataPersistence": data_layer is not None,
             "threadResumable": bool(config.code.on_chat_resume),
             # Expose whether shared threads feature is enabled (flag + app callback)
             "threadSharing": bool(
-                getattr(cfg.features, "allow_thread_sharing", False)
+                getattr(session_config.features, "allow_thread_sharing", False)
                 and getattr(config.code, "on_shared_thread_view", None)
             ),
             "markdown": markdown,
@@ -1104,9 +1110,7 @@ async def update_thread_element(
 ):
     """Update a specific thread element."""
 
-    from chainlit.context import init_ws_context
     from chainlit.element import ElementDict
-    from chainlit.session import WebsocketSession
 
     session = WebsocketSession.get_by_id(payload.sessionId)
     context = init_ws_context(session)
@@ -1140,9 +1144,7 @@ async def delete_thread_element(
 ):
     """Delete a specific thread element."""
 
-    from chainlit.context import init_ws_context
     from chainlit.element import ElementDict
-    from chainlit.session import WebsocketSession
 
     session = WebsocketSession.get_by_id(payload.sessionId)
     context = init_ws_context(session)
@@ -1291,12 +1293,9 @@ async def call_action(
     """Run an action."""
 
     from chainlit.action import Action
-    from chainlit.context import init_ws_context
-    from chainlit.session import WebsocketSession
 
     session = WebsocketSession.get_by_id(payload.sessionId)
     context = init_ws_context(session)
-    config: ChainlitConfig = session.get_config()
 
     action = Action(**payload.action)
 
@@ -1310,7 +1309,7 @@ async def call_action(
                 detail="You are not authorized to upload files for this session",
             )
 
-    callback = config.code.action_callbacks.get(action.name)
+    callback = get_session_config(session).code.action_callbacks.get(action.name)
     if callback:
         if not context.session.has_first_interaction:
             context.session.has_first_interaction = True
@@ -1443,7 +1442,6 @@ async def connect_mcp(
     from mcp.client.streamable_http import streamablehttp_client
 
     from chainlit.config import SseMcpServer, StdioMcpServer, StreamableHttpMcpServer
-    from chainlit.context import init_ws_context
     from chainlit.mcp import (
         _MCP_CONNECT_TIMEOUT_HTTP,
         _MCP_CONNECT_TIMEOUT_STDIO,
@@ -1459,11 +1457,11 @@ async def connect_mcp(
         validate_mcp_headers,
         validate_mcp_url,
     )
-    from chainlit.session import McpSession, WebsocketSession, stop_mcp_task
 
     session = WebsocketSession.get_by_id(payload.sessionId)
     context = init_ws_context(session)
-    config: ChainlitConfig = session.get_config()
+    session_config = get_session_config(session)
+    mcp_config = session_config.features.mcp
 
     if current_user:
         if (
@@ -1474,7 +1472,7 @@ async def connect_mcp(
                 status_code=401,
             )
 
-    mcp_enabled = config.features.mcp.enabled
+    mcp_enabled = mcp_config.enabled
     if not mcp_enabled:
         raise HTTPException(
             status_code=400,
@@ -1488,7 +1486,7 @@ async def connect_mcp(
     # can't be used to impersonate a configured server in the UI.
     if payload.url is not None and any(
         s.name.strip().casefold() == payload.name.strip().casefold()
-        for s in config.features.mcp.servers
+        for s in mcp_config.servers
     ):
         raise HTTPException(
             status_code=400,
@@ -1520,7 +1518,7 @@ async def connect_mcp(
         if payload.url is None:
             # Named server: look it up in developer-configured servers
             server_cfg = next(
-                (s for s in config.features.mcp.servers if s.name == payload.name),
+                (s for s in mcp_config.servers if s.name == payload.name),
                 None,
             )
             if server_cfg is None:
@@ -1575,7 +1573,7 @@ async def connect_mcp(
                 )
         else:
             # User-provided server (SSE or streamable-http only; stdio is never user-provided)
-            if not config.features.mcp.user_servers.enabled:
+            if not mcp_config.user_servers.enabled:
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -1583,7 +1581,7 @@ async def connect_mcp(
                         "Set features.mcp.user_servers.enabled = true in your config."
                     ),
                 )
-            validate_mcp_url(payload.url, config.features.mcp.user_servers.allowed_urls)
+            validate_mcp_url(payload.url, mcp_config.user_servers.allowed_urls)
             filtered_headers = validate_mcp_headers(payload.headers)
             if payload.clientType == "sse":
                 mcp_connection = SseMcpConnection(
@@ -1642,9 +1640,7 @@ async def connect_mcp(
     if isinstance(mcp_connection, (SseMcpConnection, HttpMcpConnection)):
         if is_user_provided:
             mcp_http_client_factory = make_mcp_http_client_factory(
-                _destination_in_allowlist(
-                    config.features.mcp.user_servers.allowed_urls
-                ),
+                _destination_in_allowlist(mcp_config.user_servers.allowed_urls),
                 on_blocked=_record_blocked,
             )
         else:
@@ -1804,9 +1800,9 @@ async def connect_mcp(
     mcp_client_session = cast("ClientSession", result_holder["client"])
 
     # Call the user callback
-    if config.code.on_mcp_connect:
+    if session_config.code.on_mcp_connect:
         try:
-            await config.code.on_mcp_connect(mcp_connection, mcp_client_session)
+            await session_config.code.on_mcp_connect(mcp_connection, mcp_client_session)
         except Exception as e:
             # Callback failed — tear down the connection.
             await stop_mcp_task(task, stop_event, payload.name)
@@ -1861,7 +1857,7 @@ async def connect_mcp(
     )
     old_mcp = session.swap_mcp_session(mcp_connection.name, mcp_session_obj)
     if old_mcp is not None:
-        if on_mcp_disconnect := config.code.on_mcp_disconnect:
+        if on_mcp_disconnect := session_config.code.on_mcp_disconnect:
             try:
                 await on_mcp_disconnect(payload.name, old_mcp.client)
             except Exception:
@@ -1913,9 +1909,6 @@ async def disconnect_mcp(
     payload: DisconnectMCPRequest,
     current_user: UserParam,
 ):
-    from chainlit.context import init_ws_context
-    from chainlit.session import WebsocketSession
-
     session = WebsocketSession.get_by_id(payload.sessionId)
     context = init_ws_context(session)
 
@@ -1954,8 +1947,6 @@ async def upload_file(
 ):
     """Upload a file to the session files directory."""
 
-    from chainlit.session import WebsocketSession
-
     session = WebsocketSession.get_by_id(session_id)
 
     if not session:
@@ -1970,6 +1961,10 @@ async def upload_file(
                 status_code=401,
                 detail="You are not authorized to upload files for this session",
             )
+
+    # The validators below read the config of the session in the current
+    # context, which carries its chat profile's overrides (CVE-2026-110699).
+    init_ws_context(session)
 
     session.files_dir.mkdir(exist_ok=True)
 
@@ -1987,9 +1982,7 @@ async def upload_file(
             )
 
         try:
-            # The session's config carries its chat profile's overrides,
-            # which the UI already applies (CVE-2026-110699).
-            validate_file_upload(file, spec=spec, session_config=session.get_config())
+            validate_file_upload(file, spec=spec)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2005,46 +1998,41 @@ async def upload_file(
 def validate_file_upload(
     file: UploadFile,
     spec: Optional[AskFileSpec] = None,
-    session_config: Optional[ChainlitConfig] = None,
 ):
     """Validate the file upload as configured in config.features.spontaneous_file_upload or by AskFileSpec
     for a specific message.
 
+    The config is the one in effect for the session of the current Chainlit
+    context (see `get_session_config`), else the global config.
+
     Args:
         file (UploadFile): The file to validate.
         spec (AskFileSpec): The file spec to validate against if any.
-        session_config (ChainlitConfig): The config in effect for the session,
-            with its chat profile's overrides. Defaults to the global config.
     Raises:
         ValueError: If the file is not allowed.
     """
-    effective_config = session_config if session_config is not None else config
-    feature = effective_config.features.spontaneous_file_upload
+    feature = get_session_config().features.spontaneous_file_upload
     # Without the section the UI offers no uploads, so neither does the
     # backend (CVE-2026-110699). Uploads requested by an AskFileMessage
     # (`spec`) are validated against that message's own spec.
     if not spec and (feature is None or not feature.enabled):
         raise ValueError("File upload is not enabled")
 
-    validate_file_mime_type(file, spec, session_config)
-    validate_file_size(file, spec, session_config)
+    validate_file_mime_type(file, spec)
+    validate_file_size(file, spec)
 
 
 def validate_file_mime_type(
     file: UploadFile,
     spec: Optional[AskFileSpec],
-    session_config: Optional[ChainlitConfig] = None,
 ):
     """Validate the file mime type as configured in config.features.spontaneous_file_upload.
     Args:
         file (UploadFile): The file to validate.
-        session_config (ChainlitConfig): The config in effect for the session,
-            with its chat profile's overrides. Defaults to the global config.
     Raises:
         ValueError: If the file type is not allowed.
     """
-    effective_config = session_config if session_config is not None else config
-    feature = effective_config.features.spontaneous_file_upload
+    feature = get_session_config().features.spontaneous_file_upload
     if spec:
         accept = spec.accept
     elif feature is None or feature.accept is None:
@@ -2077,18 +2065,14 @@ def validate_file_mime_type(
 def validate_file_size(
     file: UploadFile,
     spec: Optional[AskFileSpec],
-    session_config: Optional[ChainlitConfig] = None,
 ):
     """Validate the file size as configured in config.features.spontaneous_file_upload.
     Args:
         file (UploadFile): The file to validate.
-        session_config (ChainlitConfig): The config in effect for the session,
-            with its chat profile's overrides. Defaults to the global config.
     Raises:
         ValueError: If the file size is too large.
     """
-    effective_config = session_config if session_config is not None else config
-    feature = effective_config.features.spontaneous_file_upload
+    feature = get_session_config().features.spontaneous_file_upload
     if spec:
         max_size_mb = spec.max_size_mb
     elif feature is None or feature.max_size_mb is None:
@@ -2106,7 +2090,6 @@ async def get_file(
     current_user: UserParam,
 ):
     """Get a file from the session files directory."""
-    from chainlit.session import WebsocketSession
 
     session = WebsocketSession.get_by_id(session_id) if session_id else None
 
