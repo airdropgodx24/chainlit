@@ -180,6 +180,12 @@ class TestElementBase:
         assert Element.infer_type_from_mime("application/x-audio-ish") == "file"
         assert Element.infer_type_from_mime("IMAGE/PNG") == "image"
         assert Element.infer_type_from_mime("image/svg+xml") == "image"
+        # an essence that isn't a single well-formed type/subtype token is
+        # always a file: chainlit.file_serving stores it as an opaque
+        # attachment regardless of what it starts with, so it must not
+        # become a media element here either
+        assert Element.infer_type_from_mime("video/mp4, text/html") == "file"
+        assert Element.infer_type_from_mime("*/*") == "file"
 
     @pytest.mark.parametrize(
         ("element_type", "mime"),
@@ -197,16 +203,30 @@ class TestElementBase:
             element = element_type(content=b"content", mime=mime)
             assert element.get_content_disposition() == "inline"
 
-    async def test_browser_rendered_element_content_disposition_still_checks_mime(
+    @pytest.mark.parametrize("element_type", [Image, Pdf, Audio, Video])
+    def test_browser_rendered_element_content_disposition_class_level(
+        self, element_type: type[Element]
+    ):
+        """get_content_disposition is a classmethod (upstream
+        Chainlit/chainlit#2950 parity): callable on the class itself, with
+        no instance and no mime, since it is only the type's preference."""
+        assert element_type.get_content_disposition() == "inline"
+
+    async def test_browser_rendered_element_content_disposition_is_only_a_preference(
         self, mock_chainlit_context
     ):
-        """An "image" element is one of the `_BROWSER_RENDERED_TYPES`, but
-        that alone does not grant `"inline"`: an uploaded SVG can run
-        script, so `chainlit.file_serving`'s policy still downloads it
-        (CVE-2026-110699), whatever the element's type."""
+        """An "image" element is one of the `_BROWSER_RENDERED_TYPES`, so
+        this method says "inline" for it regardless of its actual mime;
+        that alone does not grant "inline" in practice, since an uploaded
+        SVG can run script. The safety decision is
+        chainlit.file_serving.storage_object_headers's, applied at the
+        upload boundary -- see test_create_element_does_not_inline_svg_
+        even_for_image_type in test_chainlit_data_layer.py and
+        test_create_element_svg_image_keeps_attachment_disposition in
+        test_sql_alchemy.py."""
         async with mock_chainlit_context:
             element = Image(content=b"<svg></svg>", mime="image/svg+xml")
-            assert element.get_content_disposition() is None
+            assert element.get_content_disposition() == "inline"
 
     @pytest.mark.parametrize("element_type", [Text, File])
     async def test_non_browser_rendered_element_content_disposition(

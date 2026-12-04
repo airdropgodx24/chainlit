@@ -134,6 +134,12 @@ class LegacyStorageClient:
         ("text/html", "application/octet-stream"),
         # keeps its type: the frontend parses JSON responses (Plotly)
         ("application/json", "application/json"),
+        # unknown-type sentinels get the WHATWG "unknown-type sniffing
+        # algorithm" treatment on a storage origin without `nosniff`, which
+        # can resolve to text/html; never pass the sentinel through, with
+        # or without a client that can set an attachment disposition.
+        ("unknown/unknown", "application/octet-stream"),
+        ("application/unknown", "application/octet-stream"),
     ],
 )
 async def test_legacy_storage_client_still_works(
@@ -232,14 +238,22 @@ async def test_positional_only_parameter_is_not_keyword_support():
 @pytest.mark.parametrize(
     ("always_passed", "expected"),
     [
-        # the Chainlit data layer always passed it: **kwargs gets it, as before
-        (True, ("image/svg+xml", 'attachment; filename="e.svg"')),
+        # the Chainlit data layer always passed it: a bare **kwargs client
+        # still gets the keyword, in case it does use it, but a `**kwargs`
+        # signature alone doesn't mean it's persisted (it may be silently
+        # ignored), so SVG still gets a type no browser renders.
+        (True, ("application/octet-stream", 'attachment; filename="e.svg"')),
         # SQLAlchemy / DynamoDB never did: **kwargs may hide a legacy client,
         # so it gets no keyword, and a type no browser renders
         (False, ("application/octet-stream", None)),
     ],
 )
 async def test_kwargs_client(always_passed, expected):
+    """A client that only declares `**kwargs` (KwargsClient here records
+    every call but never actually stores `content_disposition` as object
+    metadata, like a real adapter that ignores keywords it doesn't
+    recognize) can't be trusted to persist the disposition, so SVG must not
+    keep its own type regardless of whether the keyword is passed."""
     from chainlit.data.utils import upload_element_file
 
     storage = KwargsClient()
