@@ -182,6 +182,10 @@ class BaseSession:
 
         self.files: Dict[str, FileDict] = {}
         self.files_spec: Dict[str, AskFileSpec] = {}
+        # Files uploaded per AskFileMessage, keyed by the ask's parent
+        # message id (the `ask_parent_id` of the upload). Enforces
+        # `AskFileSpec.max_files`.
+        self.spec_file_counts: Dict[str, int] = {}
 
         self.id = id
 

@@ -840,6 +840,147 @@ def test_upload_file_size_uses_session_config(
 
 
 @pytest.mark.parametrize(
+    ("max_files", "existing_files", "expected_status"),
+    [
+        (2, 1, 200),
+        (2, 2, 400),
+        (3, 2, 200),
+        (3, 3, 400),
+        (0, 0, 400),
+    ],
+)
+def test_upload_file_max_files_check(
+    test_client: TestClient,
+    test_config: ChainlitConfig,
+    mock_session_get_by_id_patched: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    max_files: int,
+    existing_files: int,
+    expected_status: int,
+):
+    """Spontaneous uploads are rejected once the session already holds
+    `max_files` files (GHSA-f3f2-5682-4f8p)."""
+    monkeypatch.setattr(
+        test_config.features,
+        "spontaneous_file_upload",
+        SpontaneousFileUploadFeature(enabled=True, max_files=max_files),
+    )
+    mock_session_get_by_id_patched.files = {
+        f"file_{i}": {"id": f"file_{i}"} for i in range(existing_files)
+    }
+    mock_session_get_by_id_patched.persist_file = AsyncMock(
+        return_value={"id": "id", "name": "f", "type": "text/plain", "size": 1}
+    )
+
+    response = test_client.post(
+        "/project/file",
+        files={"file": ("f.txt", b"x", "text/plain")},
+        params={"session_id": mock_session_get_by_id_patched.id},
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 400:
+        mock_session_get_by_id_patched.persist_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("existing_files", "expected_status"),
+    [
+        (24, 200),
+        (25, 400),
+    ],
+)
+def test_upload_file_max_files_default(
+    test_client: TestClient,
+    test_config: ChainlitConfig,
+    mock_session_get_by_id_patched: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_files: int,
+    expected_status: int,
+):
+    """When the config leaves max_files unset, the default of 25 applies:
+    the 25th file is allowed, the 26th is rejected."""
+    monkeypatch.setattr(
+        test_config.features,
+        "spontaneous_file_upload",
+        SpontaneousFileUploadFeature(enabled=True),
+    )
+    mock_session_get_by_id_patched.files = {
+        f"file_{i}": {"id": f"file_{i}"} for i in range(existing_files)
+    }
+    mock_session_get_by_id_patched.persist_file = AsyncMock(
+        return_value={"id": "id", "name": "f", "type": "text/plain", "size": 1}
+    )
+
+    response = test_client.post(
+        "/project/file",
+        files={"file": ("f.txt", b"x", "text/plain")},
+        params={"session_id": mock_session_get_by_id_patched.id},
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 400:
+        mock_session_get_by_id_patched.persist_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("spec_max_files", "already_uploaded", "expected_status"),
+    [
+        (1, 0, 200),
+        (1, 1, 400),
+        (2, 1, 200),
+        (2, 2, 400),
+        (0, 0, 400),
+    ],
+)
+def test_upload_file_ask_spec_max_files_check(
+    test_client: TestClient,
+    test_config: ChainlitConfig,
+    mock_session_get_by_id_patched: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    spec_max_files: int,
+    already_uploaded: int,
+    expected_status: int,
+):
+    """AskFileMessage uploads are capped at the spec's own max_files, even
+    when spontaneous uploads are disabled (GHSA-f3f2-5682-4f8p)."""
+    monkeypatch.setattr(
+        test_config.features,
+        "spontaneous_file_upload",
+        SpontaneousFileUploadFeature(enabled=False),
+    )
+    mock_session_get_by_id_patched.files_spec = {
+        "mocked_parent_id": AskFileSpec(
+            step_id="mocked_file_spec",
+            timeout=1,
+            type="file",
+            accept=["text/plain"],
+            max_files=spec_max_files,
+            max_size_mb=10,
+        )
+    }
+    mock_session_get_by_id_patched.spec_file_counts = {
+        "mocked_parent_id": already_uploaded
+    }
+    mock_session_get_by_id_patched.persist_file = AsyncMock(
+        return_value={"id": "id", "name": "f", "type": "text/plain", "size": 1}
+    )
+
+    response = test_client.post(
+        "/project/file",
+        files={"file": ("f.txt", b"x", "text/plain")},
+        params={
+            "session_id": mock_session_get_by_id_patched.id,
+            "ask_parent_id": "mocked_parent_id",
+        },
+    )
+
+    assert response.status_code == expected_status
+    if expected_status == 400:
+        mock_session_get_by_id_patched.persist_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("stored_type", "expected_type", "expected_disposition"),
     [
         # rendered inline: no script can run from these

@@ -46,6 +46,7 @@ from chainlit.config import (
     APP_ROOT,
     BACKEND_ROOT,
     DEFAULT_HOST,
+    DEFAULT_MAX_FILES,
     FILES_DIRECTORY,
     PACKAGE_ROOT,
     config,
@@ -1983,13 +1984,22 @@ async def upload_file(
             )
 
         try:
-            validate_file_upload(file, spec=spec)
+            validate_file_upload(
+                file, spec=spec, session=session, ask_parent_id=ask_parent_id
+            )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
         file_response = await session.persist_file(
             name=file.filename, content=content, mime=file.content_type
         )
+
+        if ask_parent_id:
+            # Count the upload against the AskFileMessage's own limit, so a
+            # later upload for the same ask is checked against it.
+            session.spec_file_counts[ask_parent_id] = (
+                session.spec_file_counts.get(ask_parent_id, 0) + 1
+            )
 
         return JSONResponse(content=file_response)
     finally:
@@ -1999,6 +2009,8 @@ async def upload_file(
 def validate_file_upload(
     file: UploadFile,
     spec: Optional[AskFileSpec] = None,
+    session: Optional[WebsocketSession] = None,
+    ask_parent_id: Optional[str] = None,
 ):
     """Validate the file upload as configured in config.features.spontaneous_file_upload or by AskFileSpec
     for a specific message.
@@ -2009,6 +2021,9 @@ def validate_file_upload(
     Args:
         file (UploadFile): The file to validate.
         spec (AskFileSpec): The file spec to validate against if any.
+        session (WebsocketSession): The session the file is uploaded to.
+        ask_parent_id (str): The parent message id of an AskFileMessage
+            upload, if any.
     Raises:
         ValueError: If the file is not allowed.
     """
@@ -2021,6 +2036,7 @@ def validate_file_upload(
 
     validate_file_mime_type(file, spec)
     validate_file_size(file, spec)
+    validate_file_count(spec, session, ask_parent_id)
 
 
 def validate_file_mime_type(
@@ -2082,6 +2098,44 @@ def validate_file_size(
         max_size_mb = feature.max_size_mb
     if file.size is not None and file.size > max_size_mb * 1024 * 1024:
         raise ValueError("File size too large")
+
+
+def validate_file_count(
+    spec: Optional[AskFileSpec],
+    session: Optional[WebsocketSession] = None,
+    ask_parent_id: Optional[str] = None,
+):
+    """Validate the number of files uploaded as configured in
+    config.features.spontaneous_file_upload or by AskFileSpec for a
+    specific message.
+
+    A spontaneous upload counts against the session's files, capped at
+    `features.spontaneous_file_upload.max_files` (25 by default when the
+    config leaves it unset). An AskFileMessage upload counts against the
+    message's own `max_files`, through the files already uploaded for
+    that ask. A limit of 0 or less allows no files.
+
+    Args:
+        spec (AskFileSpec): The file spec to validate against if any.
+        session (WebsocketSession): The session the file is uploaded to.
+        ask_parent_id (str): The parent message id of an AskFileMessage
+            upload, if any.
+    Raises:
+        ValueError: If the file count limit is reached.
+    """
+    if spec is not None:
+        max_files = spec.max_files
+        uploaded = session.spec_file_counts.get(ask_parent_id, 0) if session else 0
+    else:
+        feature = get_session_config().features.spontaneous_file_upload
+        if feature is None or feature.max_files is None:
+            max_files = DEFAULT_MAX_FILES
+        else:
+            max_files = feature.max_files
+        uploaded = len(session.files) if session else 0
+
+    if uploaded >= max_files:
+        raise ValueError(f"Maximum number of files ({max_files}) reached")
 
 
 @router.get("/project/file/{file_id}")
