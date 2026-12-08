@@ -1984,22 +1984,24 @@ async def upload_file(
             )
 
         try:
-            validate_file_upload(
-                file, spec=spec, session=session, ask_parent_id=ask_parent_id
-            )
+            validate_file_upload(file, spec=spec)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-        file_response = await session.persist_file(
-            name=file.filename, content=content, mime=file.content_type
-        )
+        try:
+            reserve_file_slot(session, spec)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-        if ask_parent_id:
-            # Count the upload against the AskFileMessage's own limit, so a
-            # later upload for the same ask is checked against it.
-            session.spec_file_counts[ask_parent_id] = (
-                session.spec_file_counts.get(ask_parent_id, 0) + 1
+        try:
+            file_response = await session.persist_file(
+                name=file.filename, content=content, mime=file.content_type
             )
+        except Exception:
+            # Persistence failed after the slot was reserved: give the
+            # slot back so the failed upload does not consume quota.
+            release_file_slot(session, spec)
+            raise
 
         return JSONResponse(content=file_response)
     finally:
@@ -2009,21 +2011,19 @@ async def upload_file(
 def validate_file_upload(
     file: UploadFile,
     spec: Optional[AskFileSpec] = None,
-    session: Optional[WebsocketSession] = None,
-    ask_parent_id: Optional[str] = None,
 ):
     """Validate the file upload as configured in config.features.spontaneous_file_upload or by AskFileSpec
     for a specific message.
 
     The config is the one in effect for the session of the current Chainlit
-    context (see `get_session_config`), else the global config.
+    context (see `get_session_config`), else the global config. The file
+    count limit is not checked here: it is enforced by
+    `reserve_file_slot`, which checks and reserves atomically just before
+    persistence.
 
     Args:
         file (UploadFile): The file to validate.
         spec (AskFileSpec): The file spec to validate against if any.
-        session (WebsocketSession): The session the file is uploaded to.
-        ask_parent_id (str): The parent message id of an AskFileMessage
-            upload, if any.
     Raises:
         ValueError: If the file is not allowed.
     """
@@ -2036,7 +2036,6 @@ def validate_file_upload(
 
     validate_file_mime_type(file, spec)
     validate_file_size(file, spec)
-    validate_file_count(spec, session, ask_parent_id)
 
 
 def validate_file_mime_type(
@@ -2100,42 +2099,76 @@ def validate_file_size(
         raise ValueError("File size too large")
 
 
-def validate_file_count(
-    spec: Optional[AskFileSpec],
-    session: Optional[WebsocketSession] = None,
-    ask_parent_id: Optional[str] = None,
-):
-    """Validate the number of files uploaded as configured in
-    config.features.spontaneous_file_upload or by AskFileSpec for a
-    specific message.
+def get_file_count_limit(spec: Optional[AskFileSpec]) -> int:
+    """Return the file count limit for an upload.
 
-    A spontaneous upload counts against the session's files, capped at
-    `features.spontaneous_file_upload.max_files` (25 by default when the
-    config leaves it unset). An AskFileMessage upload counts against the
-    message's own `max_files`, through the files already uploaded for
-    that ask. A limit of 0 or less allows no files.
+    An AskFileMessage upload is capped at that message's own `max_files`.
+    A spontaneous upload is capped at
+    `features.spontaneous_file_upload.max_files` (`DEFAULT_MAX_FILES` by
+    default when the config leaves it unset). A limit of 0 or less allows
+    no files.
+    """
+    if spec is not None:
+        return spec.max_files
+
+    feature = get_session_config().features.spontaneous_file_upload
+    if feature is None or feature.max_files is None:
+        return DEFAULT_MAX_FILES
+    return feature.max_files
+
+
+def reserve_file_slot(
+    session: WebsocketSession,
+    spec: Optional[AskFileSpec],
+) -> None:
+    """Check the file count limit and reserve one slot for the upload.
+
+    The check and the increment run synchronously, with no await between
+    them, so concurrent uploads cannot both pass validation for the last
+    free slot: the event loop cannot switch tasks mid-reservation. The
+    caller must call `release_file_slot` if persistence then fails.
+
+    A spontaneous upload counts against `session.spontaneous_file_count`,
+    not `len(session.files)`: files persisted for assistant-generated
+    elements share the `files` store but do not consume the user's upload
+    allowance. An AskFileMessage upload counts against that ask's own
+    `max_files`, keyed by the ask's step id, so two asks sent inside the
+    same callback do not share a quota.
 
     Args:
-        spec (AskFileSpec): The file spec to validate against if any.
         session (WebsocketSession): The session the file is uploaded to.
-        ask_parent_id (str): The parent message id of an AskFileMessage
-            upload, if any.
+        spec (AskFileSpec): The file spec to validate against if any.
     Raises:
         ValueError: If the file count limit is reached.
     """
     if spec is not None:
-        max_files = spec.max_files
-        uploaded = session.spec_file_counts.get(ask_parent_id, 0) if session else 0
+        uploaded = session.spec_file_counts.get(spec.step_id, 0)
     else:
-        feature = get_session_config().features.spontaneous_file_upload
-        if feature is None or feature.max_files is None:
-            max_files = DEFAULT_MAX_FILES
-        else:
-            max_files = feature.max_files
-        uploaded = len(session.files) if session else 0
+        uploaded = session.spontaneous_file_count
 
+    max_files = get_file_count_limit(spec)
     if uploaded >= max_files:
         raise ValueError(f"Maximum number of files ({max_files}) reached")
+
+    if spec is not None:
+        session.spec_file_counts[spec.step_id] = uploaded + 1
+    else:
+        session.spontaneous_file_count = uploaded + 1
+
+
+def release_file_slot(
+    session: WebsocketSession,
+    spec: Optional[AskFileSpec],
+) -> None:
+    """Give back a slot reserved by `reserve_file_slot`, e.g. when
+    persistence failed after the reservation."""
+    if spec is not None:
+        key = spec.step_id
+        session.spec_file_counts[key] = max(
+            session.spec_file_counts.get(key, 1) - 1, 0
+        )
+    else:
+        session.spontaneous_file_count = max(session.spontaneous_file_count - 1, 0)
 
 
 @router.get("/project/file/{file_id}")

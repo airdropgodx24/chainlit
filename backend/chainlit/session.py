@@ -182,10 +182,16 @@ class BaseSession:
 
         self.files: Dict[str, FileDict] = {}
         self.files_spec: Dict[str, AskFileSpec] = {}
-        # Files uploaded per AskFileMessage, keyed by the ask's parent
-        # message id (the `ask_parent_id` of the upload). Enforces
-        # `AskFileSpec.max_files`.
+        # Files uploaded per AskFileMessage, keyed by the ask's step id
+        # (`AskFileSpec.step_id`). Enforces `AskFileSpec.max_files`. The
+        # key is the step id, not the ask's parent message id, so two
+        # asks sent inside the same callback do not share a quota.
         self.spec_file_counts: Dict[str, int] = {}
+        # Files uploaded by the user through `POST /project/file`. Counted
+        # separately from `files`: files persisted for assistant-generated
+        # elements share the `files` store but must not consume the
+        # spontaneous-upload quota.
+        self.spontaneous_file_count: int = 0
 
         self.id = id
 

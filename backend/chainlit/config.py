@@ -138,7 +138,7 @@ reaction_on_message_received = false
     #    accept = {{ "application/octet-stream" = [".xyz", ".pdb"] }}
     # Note: Using "*/*" is not recommended as it may cause browser warnings
     accept = ["*/*"]
-    max_files = 25
+    max_files = 20
     max_size_mb = 500
 
 [features.audio]
@@ -275,8 +275,9 @@ DEFAULT_ROOT_PATH = ""
 
 # Default maximum number of files a session may hold through spontaneous
 # uploads, applied when `features.spontaneous_file_upload.max_files` is
-# unset. Deployers can change it in `config.toml`.
-DEFAULT_MAX_FILES = 25
+# unset. This matches the `max_files` in the generated `config.toml`.
+# Deployers can change it in `config.toml`.
+DEFAULT_MAX_FILES = 20
 
 
 class RunSettings(BaseModel):

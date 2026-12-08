@@ -53,7 +53,7 @@ const Chat = () => {
     () => ({
       max_size_mb:
         config?.features?.spontaneous_file_upload?.max_size_mb || 500,
-      max_files: config?.features?.spontaneous_file_upload?.max_files || 25,
+      max_files: config?.features?.spontaneous_file_upload?.max_files || 20,
       accept: config?.features?.spontaneous_file_upload?.accept || {
         'application/*': [], // All application files
         'audio/*': [], // All audio files
