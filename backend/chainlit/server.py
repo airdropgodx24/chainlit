@@ -1997,6 +1997,12 @@ async def upload_file(
             file_response = await session.persist_file(
                 name=file.filename, content=content, mime=file.content_type
             )
+        except asyncio.CancelledError:
+            # Cancellation frees the slot too: CancelledError inherits
+            # from BaseException, not Exception, so it would otherwise
+            # bypass the handler below and leak the reservation.
+            release_file_slot(session, spec)
+            raise
         except Exception:
             # Persistence failed after the slot was reserved: give the
             # slot back so the failed upload does not consume quota.
@@ -2105,8 +2111,9 @@ def get_file_count_limit(spec: Optional[AskFileSpec]) -> int:
     An AskFileMessage upload is capped at that message's own `max_files`.
     A spontaneous upload is capped at
     `features.spontaneous_file_upload.max_files` (`DEFAULT_MAX_FILES` by
-    default when the config leaves it unset). A limit of 0 or less allows
-    no files.
+    default when the config leaves it unset). The cap applies per turn:
+    at most that many spontaneous uploads may be attached to one
+    message. A limit of 0 or less allows no files.
     """
     if spec is not None:
         return spec.max_files
@@ -2129,11 +2136,15 @@ def reserve_file_slot(
     caller must call `release_file_slot` if persistence then fails.
 
     A spontaneous upload counts against `session.spontaneous_file_count`,
-    not `len(session.files)`: files persisted for assistant-generated
+    the uploads in the current turn (since the last user message), not
+    `len(session.files)`: files persisted for assistant-generated
     elements share the `files` store but do not consume the user's upload
-    allowance. An AskFileMessage upload counts against that ask's own
-    `max_files`, keyed by the ask's step id, so two asks sent inside the
-    same callback do not share a quota.
+    allowance. The spontaneous cap is turn-scoped, not session-wide: a
+    new turn resets the count (`WebsocketSession.start_new_turn`), so
+    each message may carry at most `max_files` spontaneous uploads. An
+    AskFileMessage upload counts against that ask's own `max_files`,
+    keyed by the ask's step id, so two asks sent inside the same
+    callback do not share a quota.
 
     Args:
         session (WebsocketSession): The session the file is uploaded to.
